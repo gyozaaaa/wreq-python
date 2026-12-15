@@ -1,99 +1,65 @@
-# :globe_with_meridians: Proxy Usage
+# Proxies
 
-!!! info "On this page"
-    - HTTP/HTTPS proxy
-    - Proxy with Authentication
-    - Changing the proxy of a client at runtime
-    - Per-request proxy with custom headers
-    - Unix Socket proxy for local services (Docker, Podman)
-    - Constructor reference and choosing the right one
+Set `Client(proxies=[...])` to route a client's requests through a proxy, or
+pass `proxy=...` to choose a proxy for one request. These options work with
+both the asynchronous and [blocking API](blocking.md).
 
-The `Proxy` class provides several constructors depending on what you want to intercept:
+| Constructor | Requests it handles |
+| --- | --- |
+| `Proxy.all(url)` | HTTP and HTTPS destinations |
+| `Proxy.http(url)` | HTTP destinations |
+| `Proxy.https(url)` | HTTPS destinations |
+| `Proxy.unix(path)` | A local service on a Unix socket |
 
-| Constructor | What it proxies |
-|---|---|
-| `Proxy.all(url)` | All requests (HTTP + HTTPS) |
-| `Proxy.http(url)` | HTTP requests only |
-| `Proxy.https(url)` | HTTPS requests only |
-| `Proxy.unix(path)` | Requests via a Unix socket |
+`http` and `https` select the destination scheme. The proxy URL separately
+specifies how to connect to the proxy: for example,
+`Proxy.https("http://proxy.example.com:8080")` tunnels HTTPS requests through
+an HTTP proxy.
 
-You can pass a proxy in two ways:
-- **Per-client** via `Client(proxies=[...])` — applies to every request made by that client, and can be changed at any time through the `proxies` attribute.
-- **Per-request** via `wreq.get(..., proxy=...)` — overrides or sets a proxy for a single request.
+## Configuring a client
 
----
-
-## HTTP / HTTPS Proxy
-
-### Basic usage with a client
+Replace the example address with a running proxy before executing this example.
 
 ```python
 import asyncio
 from wreq import Client, Proxy
 
-async def main():
-    client = Client(
-        proxies=[Proxy.all("http://proxy.example.com:8080")]
-    )
 
-    resp = await client.get("https://httpbin.io/ip")
-    print(await resp.text())
+async def main():
+    async with Client(
+        proxies=[Proxy.all("http://proxy.example.com:8080")]
+    ) as client:
+        async with client.get("https://httpbin.org/ip") as response:
+            print(await response.json())
+
 
 asyncio.run(main())
 ```
 
-All requests made through this `client` will be routed via the proxy.
+By default, a client without `proxies` uses the system proxy: the
+`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables
+(and their lowercase forms), plus the operating system proxy settings on macOS
+and Windows.
 
----
-
-### Proxy with authentication
-
-If your proxy requires credentials, include them directly in the URL using the `username:password@host:port` syntax.
-
-**HTTP / HTTPS proxy with credentials:**
-
-```python
-proxy = Proxy.all("http://username:password@proxy.example.com:8080")
-
-client = Client(proxies=[proxy])
-```
-
-Or using the credentials separately
+For direct connections that ignore environment and system proxy settings, use
+`Client(no_proxy=True)`. This also clears proxies configured on that client.
+To exclude hosts from a particular proxy, pass an exclusion list when creating
+it:
 
 ```python
+from wreq import Proxy
+
 proxy = Proxy.all(
-    url="http://proxy.example.com:8080",
-    username="username",
-    password="password"
-)
-
-client = Client(proxies=[proxy])
-```
-
-**SOCKS5 proxy with credentials:**
-
-```python
-# SOCKS5
-client = Client(
-    proxies=[Proxy.all("socks5://username:password@127.0.0.1:1080")]
-)
-
-
-# SOCKS5h (DNS also resolved by the proxy)
-client = Client(
-    proxies=[Proxy.all("socks5h://username:password@127.0.0.1:6152")]
+    "http://proxy.example.com:8080",
+    exclusion="localhost,127.0.0.1,internal.example.com",
 )
 ```
-
-> The difference between `socks5://` and `socks5h://` is that `socks5h` delegates DNS resolution to the proxy server, which helps avoid DNS leaks.
-
----
 
 ## Changing the proxy at runtime
 
-The proxies of a client are not frozen at construction time: assigning to the `proxies`
-attribute swaps them for every request made afterwards, which is handy to rotate through
-a pool of proxies while reusing the same client.
+The proxies of a client are not frozen at construction time: assigning to the
+`proxies` attribute swaps them for every request made afterwards, which is handy
+to rotate through a pool of proxies while reusing the same client.
 
 ```python
 import asyncio
@@ -105,103 +71,128 @@ POOL = [
     "http://proxy-3.example.com:8080",
 ]
 
+
 async def main():
-    client = Client(cookie_store=True)
+    async with Client(cookie_store=True) as client:
+        for url in POOL:
+            client.proxies = Proxy.all(url)
+            async with client.get("https://httpbin.org/ip") as response:
+                print(await response.json())
 
-    for url in POOL:
-        client.proxies = Proxy.all(url)
-        resp = await client.get("https://httpbin.io/ip")
-        print(await resp.text())
+        # Go back to the system proxy settings.
+        client.proxies = None
 
-    # Go back to the system proxy settings.
-    client.proxies = None
 
 asyncio.run(main())
 ```
 
-The rest of the client configuration — headers, emulation, timeouts, TLS options — and its
-cookie jar are kept across the change. Requests already in flight keep using the proxy they
-started with, and connections opened through the previous proxies are not reused.
+The rest of the client configuration — headers, emulation, timeouts, TLS
+options — and its cookie jar are kept across the change. Requests already in
+flight keep using the proxy they started with, and connections opened through
+the previous proxies are not reused.
 
-Both the attribute and the `proxies=` argument of the constructor take either a single
-`Proxy` or a sequence of them, so the brackets can be dropped when there is only one:
+Both the attribute and the `proxies=` argument of the constructor take either a
+single `Proxy` or a sequence of them, so the brackets can be dropped when there
+is only one:
 
 ```python
 client = Client(proxies=Proxy.all("http://proxy.example.com:8080"))
 client.proxies = Proxy.all("http://other.example.com:8080")
 ```
 
-Reading the attribute always gives back a list, or `None` when the client has no proxies:
+Reading the attribute always gives back a list, or `None` when the client has
+no proxies:
 
 ```python
 client = Client(proxies=Proxy.all("http://proxy.example.com:8080"))
 print(client.proxies)  # [<Proxy ...>]
 ```
 
-> **Note:** a client created with `no_proxy=True` never uses a proxy, just like when both
-> options are passed to the constructor.
+A client created with `no_proxy=True` never uses a proxy, just like when both
+options are passed to the constructor. The same attribute is available on the
+[blocking client](blocking.md).
 
-The same attribute is available on the blocking client:
+## Proxy authentication
+
+Supply both `username` and `password`, or include them in the proxy URL.
 
 ```python
-from wreq.blocking import Client
 from wreq import Proxy
 
-client = Client()
-client.proxies = Proxy.all("http://proxy.example.com:8080")
-print(client.get("https://httpbin.io/ip").text())
+proxy = Proxy.all(
+    "http://proxy.example.com:8080",
+    username="username",
+    password="password",
+)
 ```
 
----
+For a proxy that expects another HTTP authorization scheme, use
+`custom_http_auth="Bearer example-token"`. These options authenticate to the
+proxy; [request authentication](auth.md) authenticates to the destination.
 
-### Per-request proxy with custom headers
+## SOCKS proxies
 
-You can configure a proxy for a single request and attach custom headers sent to the proxy server:
+Use `socks5://` for local DNS resolution or `socks5h://` to resolve destination
+hostnames at the proxy. SOCKS4 and SOCKS4a URLs are also supported.
+
+```python
+from wreq import Proxy
+
+proxy = Proxy.all("socks5h://username:password@127.0.0.1:1080")
+```
+
+Pass this object to `Client(proxies=[proxy])` or a request's `proxy` argument.
+
+## Selecting a proxy for one request
+
+Use the singular `proxy` argument on requests. `custom_http_headers` configures
+headers for the HTTP proxy connection, such as headers required by a provider
+on a CONNECT request. Use the request's `headers` argument for destination
+headers.
 
 ```python
 import asyncio
-import wreq
-from wreq import Proxy
+from wreq import Client, Proxy
+
 
 async def main():
-    resp = await wreq.get(
-        "https://httpbin.io/anything",
-        proxy=Proxy.all(
-                url="http://127.0.0.1:6152",
-                custom_http_headers={
-                    "user-agent": "wreq",
-                    "accept": "*/*",
-                    "accept-encoding": "gzip, deflate, br",
-                    "x-proxy": "wreq",
-                },
-            )
-    )
-    print(await resp.text())
+    async with Client() as client:
+        async with client.get(
+            "https://httpbin.org/ip",
+            proxy=Proxy.all(
+                "http://proxy.example.com:8080",
+                custom_http_headers={"X-Proxy-Region": "us"},
+            ),
+        ) as response:
+            print(await response.json())
+
 
 asyncio.run(main())
 ```
 
-> **Note:** `custom_http_headers` are headers sent *to the proxy itself*, not to the final destination server.
+## Unix sockets
 
----
-
-## Unix Socket Proxy
-
-Unix sockets allow communication with local services without going through a network port. This is common when working with Docker, Podman, or other daemons that expose a socket file.
+On Unix platforms, `Proxy.unix` connects to a local socket. The example below
+requires access to a running Docker daemon at `/var/run/docker.sock`. Change
+the path and endpoint for another service. This constructor is not supported
+on Windows.
 
 ```python
 import asyncio
-import wreq
-from wreq import Proxy
+from wreq import Client, Proxy
+
 
 async def main():
-    resp = await wreq.get(
-        "http://localhost/v1.41/containers/json",
-        proxies=[Proxy.unix("/var/run/docker.sock")],
-    )
-    print(await resp.text())
+    async with Client() as client:
+        async with client.get(
+            "http://localhost/containers/json",
+            proxy=Proxy.unix("/var/run/docker.sock"),
+        ) as response:
+            print(await response.json())
+
 
 asyncio.run(main())
 ```
 
-Even though the URL says `http://localhost`, the request never touches the network. It goes directly through the socket file at the given path.
+The URL supplies the HTTP request path and host; the connection uses the socket
+instead of a TCP port.

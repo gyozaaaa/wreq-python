@@ -1,7 +1,7 @@
 import pytest
 import wreq
 from wreq.emulation import Emulation
-from wreq.tls import CertStore
+from wreq.tls import CertStore, ExtensionType, TlsOptions
 
 
 @pytest.mark.asyncio
@@ -27,10 +27,11 @@ async def test_badssl_invalid_cert():
         peer_der_cert = tls_info.peer_certificate()
         assert peer_der_cert is not None
 
-        assert isinstance(peer_der_cert, bytes)
+        assert type(peer_der_cert) is memoryview
+        assert peer_der_cert.readonly
         assert len(peer_der_cert) > 0
 
-        cert_store = CertStore(der_certs=[peer_der_cert])
+        cert_store = CertStore(der_certs=[bytes(peer_der_cert)])
         assert cert_store is not None
 
         client = wreq.Client(tls_verify=cert_store)
@@ -62,3 +63,13 @@ def test_client_tls_verify_path_read_once(tmp_path):
     client.proxies = None
 
     assert client.headers["x-one"] == b"1"
+
+
+def test_tls_options_trust_anchors_and_grease_sigalgs():
+    opts = TlsOptions(grease_sigalgs_enabled=True, trust_anchors=b"")
+    assert opts is not None
+
+
+def test_extension_type_trust_anchors():
+    opts = TlsOptions(extension_permutation=[ExtensionType.TRUST_ANCHORS])
+    assert opts is not None

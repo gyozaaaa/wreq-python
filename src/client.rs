@@ -1,5 +1,4 @@
 pub mod body;
-pub mod nogil;
 pub mod req;
 pub mod resp;
 
@@ -13,34 +12,38 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use pyo3::{IntoPyObjectExt, coroutine::CancelHandle, prelude::*, pybacked::PyBackedStr};
+use derive_deftly::Deftly;
+use pyo3::{
+    IntoPyObjectExt, exceptions::PyValueError, prelude::*, pybacked::PyBackedStr, types::PyDict,
+};
 use req::{Request, WebSocketRequest};
 use tokio_util::sync::CancellationToken;
 use wreq::tls::trust::CertStore;
 
 use self::{
-    nogil::NoGIL,
     req::{execute_preconnect, execute_request, execute_websocket_request},
     resp::{BlockingResponse, BlockingWebSocket, Response, WebSocket},
 };
 use crate::{
     cookie::Jar,
-    dns::{DnsOptions, HickoryResolver, LookupIpStrategy},
+    coroutine::{self, Coroutine},
+    dns::{DnsOptions, HickoryResolver},
     emulate::EmulationLike,
     error::Error,
-    extractor::Extractor,
+    extractor::{Extractor, Text},
     header::{HeaderMap, HeaderUpdate, OrigHeaderMap},
     http::Method,
     http1::Http1Options,
     http2::Http2Options,
+    macros::reject_unknown_kwargs,
     proxy::{Proxies, Proxy},
-    redirect,
+    redirect, runtime,
     tls::{Identity, KeyLog, TlsOptions, TlsVerify, TlsVersion},
 };
 
-/// A IP socket address.
+/// An IP socket address.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[pyclass(eq, str, frozen, skip_from_py_object)]
+#[pyclass(eq, str, frozen)]
 pub struct SocketAddr(pub std::net::SocketAddr);
 
 #[pymethods]
@@ -59,100 +62,135 @@ impl SocketAddr {
 impl_print_str!(Display, SocketAddr);
 
 /// A builder for `Client`.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Deftly)]
+#[derive_deftly(ExtractOptions)]
+#[deftly(deny_unknown)]
 struct Builder {
+    runtime: Option<runtime::Runtime>,
+
     /// The Emulation settings for the client.
     emulation: Option<EmulationLike>,
+
     /// The user agent to use for the client.
     user_agent: Option<String>,
+
     /// The headers to use for the client.
     headers: Option<HeaderMap>,
+
     /// The original headers to use for the client.
     orig_headers: Option<OrigHeaderMap>,
+
     /// Whether to use referer.
     referer: Option<bool>,
+
     /// Whether to redirect policy.
     redirect: Option<redirect::Policy>,
+
     /// Whether to raise for status.
     raise_for_status: Option<bool>,
 
     // ========= Cookie options =========
     /// Whether to use cookie store.
     cookie_store: Option<bool>,
+
     /// Whether to use cookie store provider.
     cookie_provider: Option<Jar>,
 
     // ========= Timeout options =========
     /// The timeout to use for the client.
     timeout: Option<Duration>,
+
     /// The connect timeout to use for the client.
     connect_timeout: Option<Duration>,
+
     /// The read timeout to use for the client.
     read_timeout: Option<Duration>,
 
     // ========= TCP options =========
     /// Set that all sockets have `SO_KEEPALIVE` set with the supplied duration.
     tcp_keepalive: Option<Duration>,
+
     /// Set the interval between TCP keepalive probes.
     tcp_keepalive_interval: Option<Duration>,
+
     /// Set the number of retries for TCP keepalive.
     tcp_keepalive_retries: Option<u32>,
+
     /// Set an optional user timeout for TCP sockets.
     tcp_user_timeout: Option<Duration>,
+
     /// Set that all sockets have `NO_DELAY` set.
     tcp_nodelay: Option<bool>,
+
     /// Set that all sockets have `SO_REUSEADDR` set.
     tcp_reuse_address: Option<bool>,
 
     // ========= Connection pool options =========
     /// Set an optional timeout for idle sockets being kept-alive.
     pool_idle_timeout: Option<Duration>,
+
     /// Sets the maximum idle connection per host allowed in the pool.
     pool_max_idle_per_host: Option<usize>,
+
     /// Sets the maximum number of connections in the pool.
     pool_max_size: Option<usize>,
+
+    // ========= Network options =========
+    /// Whether to disable the proxy for the client.
+    no_proxy: Option<bool>,
+
+    /// The proxies to use for the client.
+    proxies: Option<Proxies>,
+
+    /// Bind to a local IP Address.
+    local_address: Option<IpAddr>,
+
+    /// Bind to local IP Addresses (IPv4, IPv6).
+    local_addresses: Option<Extractor<(Option<Ipv4Addr>, Option<Ipv6Addr>)>>,
+
+    /// Bind to an interface by `SO_BINDTODEVICE`.
+    interface: Option<String>,
+
+    /// Whether to use HTTPS only.
+    https_only: Option<bool>,
 
     // ========= Protocol options =========
     /// Whether to use the HTTP/1 protocol only.
     http1_only: Option<bool>,
+
     /// Whether to use the HTTP/2 protocol only.
     http2_only: Option<bool>,
-    /// Whether to use HTTPS only.
-    https_only: Option<bool>,
+
     /// Sets the HTTP/1 options for the client.
     http1_options: Option<Http1Options>,
+
     /// sets the HTTP/2 options for the client.
     http2_options: Option<Http2Options>,
 
     // ========= TLS options =========
     /// Whether to verify the SSL certificate or root certificate file path.
     tls_verify: Option<TlsVerify>,
+
     /// Whether to verify the hostname in the SSL certificate.
     tls_verify_hostname: Option<bool>,
+
     /// Represents a private key and X509 cert as a client certificate.
     tls_identity: Option<Identity>,
+
     /// Key logging policy for TLS session keys.
     tls_keylog: Option<KeyLog>,
+
     /// Add TLS information as `TlsInfo` extension to responses.
     tls_info: Option<bool>,
+
     /// The minimum TLS version to use for the client.
     tls_min_version: Option<TlsVersion>,
+
     /// The maximum TLS version to use for the client.
     tls_max_version: Option<TlsVersion>,
+
     /// Sets the TLS options for the client.
     tls_options: Option<TlsOptions>,
-
-    // ========= Network options =========
-    /// Whether to disable the proxy for the client.
-    no_proxy: Option<bool>,
-    /// The proxies to use for the client.
-    proxies: Option<Proxies>,
-    /// Bind to a local IP Address.
-    local_address: Option<IpAddr>,
-    /// Bind to local IP Addresses (IPv4, IPv6).
-    local_addresses: Option<Extractor<(Option<Ipv4Addr>, Option<Ipv6Addr>)>>,
-    /// Bind to an interface by `SO_BINDTODEVICE`.
-    interface: Option<String>,
 
     // ========= DNS options =========
     dns_options: Option<DnsOptions>,
@@ -160,74 +198,15 @@ struct Builder {
     // ========= Compression options =========
     /// Sets gzip as an accepted encoding.
     gzip: Option<bool>,
+
     /// Sets brotli as an accepted encoding.
     brotli: Option<bool>,
+
     /// Sets deflate as an accepted encoding.
     deflate: Option<bool>,
+
     /// Sets zstd as an accepted encoding.
     zstd: Option<bool>,
-}
-
-impl FromPyObject<'_, '_> for Builder {
-    type Error = PyErr;
-
-    fn extract(ob: Borrowed<PyAny>) -> PyResult<Self> {
-        let mut builder = Self::default();
-        extract_option!(ob, builder, emulation);
-        extract_option!(ob, builder, user_agent);
-        extract_option!(ob, builder, headers);
-        extract_option!(ob, builder, orig_headers);
-        extract_option!(ob, builder, referer);
-        extract_option!(ob, builder, redirect);
-        extract_option!(ob, builder, raise_for_status);
-
-        extract_option!(ob, builder, cookie_store);
-        extract_option!(ob, builder, cookie_provider);
-
-        extract_option!(ob, builder, timeout);
-        extract_option!(ob, builder, connect_timeout);
-        extract_option!(ob, builder, read_timeout);
-
-        extract_option!(ob, builder, tcp_keepalive);
-        extract_option!(ob, builder, tcp_keepalive_interval);
-        extract_option!(ob, builder, tcp_keepalive_retries);
-        extract_option!(ob, builder, tcp_user_timeout);
-        extract_option!(ob, builder, tcp_nodelay);
-        extract_option!(ob, builder, tcp_reuse_address);
-
-        extract_option!(ob, builder, pool_idle_timeout);
-        extract_option!(ob, builder, pool_max_idle_per_host);
-        extract_option!(ob, builder, pool_max_size);
-
-        extract_option!(ob, builder, no_proxy);
-        extract_option!(ob, builder, proxies);
-        extract_option!(ob, builder, local_address);
-        extract_option!(ob, builder, local_addresses);
-        extract_option!(ob, builder, interface);
-
-        extract_option!(ob, builder, https_only);
-        extract_option!(ob, builder, http1_only);
-        extract_option!(ob, builder, http2_only);
-        extract_option!(ob, builder, http1_options);
-        extract_option!(ob, builder, http2_options);
-
-        extract_option!(ob, builder, tls_verify);
-        extract_option!(ob, builder, tls_verify_hostname);
-        extract_option!(ob, builder, tls_identity);
-        extract_option!(ob, builder, tls_keylog);
-        extract_option!(ob, builder, tls_info);
-        extract_option!(ob, builder, tls_min_version);
-        extract_option!(ob, builder, tls_max_version);
-        extract_option!(ob, builder, tls_options);
-
-        extract_option!(ob, builder, dns_options);
-
-        extract_option!(ob, builder, gzip);
-        extract_option!(ob, builder, brotli);
-        extract_option!(ob, builder, deflate);
-        extract_option!(ob, builder, zstd);
-        Ok(builder)
-    }
 }
 
 /// The swappable state of a `Client`.
@@ -242,15 +221,22 @@ struct Inner {
 }
 
 /// A client for making HTTP requests.
-#[derive(Default, Clone)]
-#[pyclass(subclass, frozen, skip_from_py_object)]
+/// Unknown keyword arguments raise `TypeError` at call time.
+#[derive(Clone)]
+#[pyclass(subclass, frozen)]
 pub struct Client {
     inner: Arc<ArcSwap<Inner>>,
+    /// The configuration the client was built from, kept to rebuild it when its headers
+    /// or proxies are replaced.
     config: Option<Arc<Builder>>,
     /// Serializes the rebuilds of the client, so that concurrent updates of its headers
     /// and proxies cannot lose each other.
     rebuild: Arc<Mutex<()>>,
+    /// Runs this client's requests and response reads, keeping the runtime alive.
+    runtime: runtime::Runtime,
+    /// Cancelled by `close()`; pending and new requests then fail with `CancelledError`.
     cancel: CancellationToken,
+    /// Turn error statuses into exceptions for every request.
     raise_for_status: bool,
 
     /// Get the cookie jar of the client.
@@ -262,15 +248,16 @@ pub struct Client {
 ///
 /// This is a snapshot of the headers of the client it was taken from: mutating it
 /// rebuilds that client, so that the change applies to the requests made afterwards.
-#[pyclass(extends = HeaderMap, skip_from_py_object)]
+#[pyclass(extends = HeaderMap)]
 pub struct ClientHeaders(Client);
 
 /// A blocking client for making HTTP requests.
+/// Unknown keyword arguments raise `TypeError` when the function is called.
 #[derive(Default)]
-#[pyclass(name = "Client", subclass, frozen, skip_from_py_object)]
+#[pyclass(name = "Client", subclass, frozen)]
 pub struct BlockingClient(Client);
 
-// ====== Client =====
+// ===== impl Client =====
 
 impl Client {
     /// Locks the client for a rebuild.
@@ -295,23 +282,81 @@ impl Client {
         }));
         Ok(())
     }
+
+    /// Return a coroutine named `qualname` that sends the request when awaited.
+    fn send<'py>(
+        &self,
+        py: Python<'py>,
+        qualname: &'static str,
+        method: Method,
+        url: PyBackedStr,
+        kwds: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        let kwds = reject_unknown_kwargs(kwds, Request::FIELDS)?.map(Bound::unbind);
+        coroutine::managed(py, qualname, self.clone().execute(method, url, kwds))
+    }
+
+    /// Send a request on the client's runtime, extracting options on first await so an
+    /// async generator body binds to the running loop.
+    pub(crate) async fn execute(
+        self,
+        method: Method,
+        url: PyBackedStr,
+        kwds: Option<Py<PyDict>>,
+    ) -> PyResult<Response> {
+        let kwds = Python::attach(|py| kwds.map(|kwds| kwds.bind(py).extract()).transpose())?;
+        self.runtime
+            .clone()
+            .run_task(execute_request(self, method, url, kwds))
+            .await
+    }
+
+    /// Open a WebSocket on the client's runtime, extracting options on first await.
+    pub(crate) async fn connect(
+        self,
+        url: PyBackedStr,
+        kwds: Option<Py<PyDict>>,
+    ) -> PyResult<WebSocket> {
+        let kwds = Python::attach(|py| kwds.map(|kwds| kwds.bind(py).extract()).transpose())?;
+        self.runtime
+            .clone()
+            .run_task(execute_websocket_request(self, url, kwds))
+            .await
+    }
 }
 
-#[pymethods]
+impl Default for Client {
+    fn default() -> Self {
+        let runtime = runtime::Runtime::shared();
+        Self {
+            inner: Arc::default(),
+            config: None,
+            rebuild: Arc::default(),
+            runtime: runtime.clone(),
+            cancel: CancellationToken::new(),
+            raise_for_status: false,
+            cookie_jar: None,
+        }
+    }
+}
+
 impl Client {
-    /// Creates a new Client instance.
-    #[new]
-    #[pyo3(signature = (**kwds))]
-    fn new(py: Python, kwds: Option<Builder>) -> PyResult<Client> {
+    /// Build a client for either API from its options.
+    fn build(py: Python, kwds: Option<Builder>) -> PyResult<Client> {
         let mut config = kwds;
+        let mut runtime = None;
         let mut cookie_jar: Option<Jar> = None;
         let mut headers: Option<HeaderMap> = None;
         let mut proxies: Option<Vec<Proxy>> = None;
         let mut raise_for_status = false;
 
         if let Some(config) = config.as_mut() {
+            // Runtime options. The runtime is kept on the client, apart from the
+            // configuration that its rebuilds go through.
+            runtime = config.runtime.take();
+
             // Cookie options. The jar is resolved upfront, so that it survives the
-            // rebuilds of the client triggered by a proxy update.
+            // rebuilds of the client triggered by a header or proxy update.
             cookie_jar = match config.cookie_provider.take() {
                 Some(jar) => Some(jar),
                 // `cookie_store` is true and no provider was given, so create a default jar to
@@ -337,6 +382,10 @@ impl Client {
         }
 
         py.detach(move || {
+            let runtime = match runtime {
+                Some(runtime) => runtime.select()?,
+                None => runtime::Runtime::shared().clone(),
+            };
             let client = build_client(config.clone(), headers.clone(), proxies.clone())?;
             Ok(Client {
                 inner: Arc::new(ArcSwap::from_pointee(Inner {
@@ -345,12 +394,45 @@ impl Client {
                     proxies,
                 })),
                 config: config.map(Arc::new),
-                rebuild: Arc::new(Mutex::new(())),
+                rebuild: Arc::default(),
+                runtime,
                 cancel: CancellationToken::new(),
                 raise_for_status,
                 cookie_jar,
             })
         })
+    }
+}
+
+#[pymethods]
+impl Client {
+    /// Creates a new Client instance.
+    #[new]
+    #[pyo3(signature = (**kwds))]
+    fn new(py: Python, kwds: Option<Builder>) -> PyResult<Client> {
+        // Nothing would drive its work while a coroutine waits.
+        if kwds
+            .as_ref()
+            .and_then(|config| config.runtime.as_ref())
+            .is_some_and(runtime::Runtime::is_current_thread)
+        {
+            return Err(PyValueError::new_err(
+                "CURRENT_THREAD runtimes only serve blocking clients",
+            ));
+        }
+        Client::build(py, kwds)
+    }
+
+    /// Cancel pending requests and reject new ones with asyncio.CancelledError.
+    /// Existing responses, WebSockets and the shared runtime remain usable.
+    pub fn close(&self) {
+        self.cancel.cancel();
+    }
+
+    /// The runtime used by this client and its responses.
+    #[getter]
+    pub fn runtime(&self) -> runtime::Runtime {
+        self.runtime.clone()
     }
 
     /// Get the default headers of the client.
@@ -376,7 +458,6 @@ impl Client {
     }
 
     /// Get the proxies of the client.
-    #[inline]
     #[getter]
     pub fn proxies(&self) -> Option<Vec<Proxy>> {
         self.inner.load().proxies.clone()
@@ -398,124 +479,105 @@ impl Client {
         })
     }
 
-    /// Close the client, preventing any new requests.
-    #[inline]
-    pub fn close(&self) {
-        self.cancel.cancel();
-    }
-
     /// Make a GET request to the given URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
-    pub async fn get(
+    pub fn get<'py>(
         &self,
-        #[pyo3(cancel_handle)] cancel: CancelHandle,
+        py: Python<'py>,
         url: PyBackedStr,
-        kwds: Option<Request>,
-    ) -> PyResult<Response> {
-        self.request(cancel, Method::GET, url, kwds).await
+        kwds: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        self.send(py, "Client.get", Method::GET, url, kwds)
     }
 
     /// Make a HEAD request to the given URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
-    pub async fn head(
+    pub fn head<'py>(
         &self,
-        #[pyo3(cancel_handle)] cancel: CancelHandle,
+        py: Python<'py>,
         url: PyBackedStr,
-        kwds: Option<Request>,
-    ) -> PyResult<Response> {
-        self.request(cancel, Method::HEAD, url, kwds).await
+        kwds: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        self.send(py, "Client.head", Method::HEAD, url, kwds)
     }
 
     /// Make a POST request to the given URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
-    pub async fn post(
+    pub fn post<'py>(
         &self,
-        #[pyo3(cancel_handle)] cancel: CancelHandle,
+        py: Python<'py>,
         url: PyBackedStr,
-        kwds: Option<Request>,
-    ) -> PyResult<Response> {
-        self.request(cancel, Method::POST, url, kwds).await
+        kwds: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        self.send(py, "Client.post", Method::POST, url, kwds)
     }
 
     /// Make a PUT request to the given URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
-    pub async fn put(
+    pub fn put<'py>(
         &self,
-        #[pyo3(cancel_handle)] cancel: CancelHandle,
+        py: Python<'py>,
         url: PyBackedStr,
-        kwds: Option<Request>,
-    ) -> PyResult<Response> {
-        self.request(cancel, Method::PUT, url, kwds).await
+        kwds: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        self.send(py, "Client.put", Method::PUT, url, kwds)
     }
 
     /// Make a DELETE request to the given URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
-    pub async fn delete(
+    pub fn delete<'py>(
         &self,
-        #[pyo3(cancel_handle)] cancel: CancelHandle,
+        py: Python<'py>,
         url: PyBackedStr,
-        kwds: Option<Request>,
-    ) -> PyResult<Response> {
-        self.request(cancel, Method::DELETE, url, kwds).await
+        kwds: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        self.send(py, "Client.delete", Method::DELETE, url, kwds)
     }
 
     /// Make a PATCH request to the given URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
-    pub async fn patch(
+    pub fn patch<'py>(
         &self,
-        #[pyo3(cancel_handle)] cancel: CancelHandle,
+        py: Python<'py>,
         url: PyBackedStr,
-        kwds: Option<Request>,
-    ) -> PyResult<Response> {
-        self.request(cancel, Method::PATCH, url, kwds).await
+        kwds: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        self.send(py, "Client.patch", Method::PATCH, url, kwds)
     }
 
     /// Make a OPTIONS request to the given URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
-    pub async fn options(
+    pub fn options<'py>(
         &self,
-        #[pyo3(cancel_handle)] cancel: CancelHandle,
+        py: Python<'py>,
         url: PyBackedStr,
-        kwds: Option<Request>,
-    ) -> PyResult<Response> {
-        self.request(cancel, Method::OPTIONS, url, kwds).await
+        kwds: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        self.send(py, "Client.options", Method::OPTIONS, url, kwds)
     }
 
     /// Make a TRACE request to the given URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
-    pub async fn trace(
+    pub fn trace<'py>(
         &self,
-        #[pyo3(cancel_handle)] cancel: CancelHandle,
+        py: Python<'py>,
         url: PyBackedStr,
-        kwds: Option<Request>,
-    ) -> PyResult<Response> {
-        self.request(cancel, Method::TRACE, url, kwds).await
+        kwds: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        self.send(py, "Client.trace", Method::TRACE, url, kwds)
     }
 
     /// Make a request with the given method and URL.
-    #[inline]
+    /// Unknown keywords raise `TypeError` when this method is called.
     #[pyo3(signature = (method, url, **kwds))]
-    pub async fn request(
+    pub fn request<'py>(
         &self,
-        #[pyo3(cancel_handle)] cancel: CancelHandle,
+        py: Python<'py>,
         method: Method,
         url: PyBackedStr,
-        kwds: Option<Request>,
-    ) -> PyResult<Response> {
-        NoGIL::new_with_token(
-            execute_request(self.clone(), method, url, kwds),
-            cancel,
-            self.cancel.clone(),
-        )
-        .await
+        kwds: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        self.send(py, "Client.request", method, url, kwds)
     }
 
     /// Open a connection to the origin of `url`, and leave it idle in the pool.
@@ -524,49 +586,53 @@ impl Client {
     /// the same proxies, with the same TLS and HTTP/2 settings. Each call opens
     /// a new connection, whether or not one is already idle, so it is worth it
     /// only where the request that will use it cannot be made yet.
-    #[inline]
     #[pyo3(signature = (url))]
-    pub async fn preconnect(
+    pub fn preconnect<'py>(
         &self,
-        #[pyo3(cancel_handle)] cancel: CancelHandle,
+        py: Python<'py>,
         url: PyBackedStr,
-    ) -> PyResult<()> {
-        NoGIL::new_with_token(
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        coroutine::spawn(
+            py,
+            "Client.preconnect",
+            &self.runtime,
             execute_preconnect(self.clone(), url),
-            cancel,
-            self.cancel.clone(),
         )
-        .await
     }
 
     /// Make a WebSocket request to the given URL.
-    #[inline]
+    /// Unknown keywords raise `TypeError` when this method is called.
     #[pyo3(signature = (url, **kwds))]
-    pub async fn websocket(
+    pub fn websocket<'py>(
         &self,
-        #[pyo3(cancel_handle)] cancel: CancelHandle,
+        py: Python<'py>,
         url: PyBackedStr,
-        kwds: Option<WebSocketRequest>,
-    ) -> PyResult<WebSocket> {
-        NoGIL::new_with_token(
-            execute_websocket_request(self.clone(), url, kwds),
-            cancel,
-            self.cancel.clone(),
-        )
-        .await
+        kwds: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        let kwds = reject_unknown_kwargs(kwds, WebSocketRequest::FIELDS)?.map(Bound::unbind);
+        coroutine::managed(py, "Client.websocket", self.clone().connect(url, kwds))
     }
 }
 
 #[pymethods]
 impl Client {
-    #[inline]
-    async fn __aenter__(slf: Py<Self>) -> PyResult<Py<Self>> {
-        Ok(slf)
+    fn __aenter__(slf: Bound<'_, Self>) -> PyResult<Bound<'_, Coroutine>> {
+        coroutine::ready("Client.__aenter__", slf)
     }
 
-    #[inline]
-    async fn __aexit__(&self, _exc_type: Py<PyAny>, _exc_val: Py<PyAny>, _traceback: Py<PyAny>) {
-        self.close();
+    /// Close the client like `close()`: cancel pending requests and reject new ones.
+    fn __aexit__<'py>(
+        &self,
+        py: Python<'py>,
+        _exc_type: Py<PyAny>,
+        _exc_val: Py<PyAny>,
+        _traceback: Py<PyAny>,
+    ) -> PyResult<Bound<'py, Coroutine>> {
+        let cancel = self.cancel.clone();
+        coroutine::local(py, "Client.__aexit__", async move {
+            cancel.cancel();
+            Ok(())
+        })
     }
 }
 
@@ -574,16 +640,20 @@ impl Client {
 
 #[pymethods]
 impl BlockingClient {
+    /// The runtime used by this client and its responses.
+    #[getter]
+    pub fn runtime(&self) -> runtime::Runtime {
+        self.0.runtime()
+    }
+
     /// Creates a new blocking Client instance.
     #[new]
-    #[inline]
     #[pyo3(signature = (**kwds))]
     fn new(py: Python, kwds: Option<Builder>) -> PyResult<BlockingClient> {
-        Client::new(py, kwds).map(BlockingClient)
+        Client::build(py, kwds).map(BlockingClient)
     }
 
     /// Get the cookie jar of the client.
-    #[inline]
     #[getter]
     pub fn cookie_jar(&self) -> Option<Jar> {
         self.0.cookie_jar.clone()
@@ -627,14 +697,13 @@ impl BlockingClient {
         self.0.set_proxies(py, proxies)
     }
 
-    /// Close the client, preventing any new requests.
-    #[inline]
+    /// Cancel pending requests and reject new ones with asyncio.CancelledError.
+    /// Existing responses, WebSockets and the shared runtime remain usable.
     pub fn close(&self) {
         self.0.close();
     }
 
     /// Make a GET request to the specified URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
     pub fn get(
         &self,
@@ -646,7 +715,6 @@ impl BlockingClient {
     }
 
     /// Make a POST request to the specified URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
     pub fn post(
         &self,
@@ -658,7 +726,6 @@ impl BlockingClient {
     }
 
     /// Make a PUT request to the specified URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
     pub fn put(
         &self,
@@ -670,7 +737,6 @@ impl BlockingClient {
     }
 
     /// Make a PATCH request to the specified URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
     pub fn patch(
         &self,
@@ -682,7 +748,6 @@ impl BlockingClient {
     }
 
     /// Make a DELETE request to the specified URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
     pub fn delete(
         &self,
@@ -694,7 +759,6 @@ impl BlockingClient {
     }
 
     /// Make a HEAD request to the specified URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
     pub fn head(
         &self,
@@ -706,7 +770,6 @@ impl BlockingClient {
     }
 
     /// Make a OPTIONS request to the specified URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
     pub fn options(
         &self,
@@ -718,7 +781,6 @@ impl BlockingClient {
     }
 
     /// Make a TRACE request to the specified URL.
-    #[inline(always)]
     #[pyo3(signature = (url, **kwds))]
     pub fn trace(
         &self,
@@ -729,7 +791,8 @@ impl BlockingClient {
         self.request(py, Method::TRACE, url, kwds)
     }
 
-    /// Make a rqeuest with the specified method and URL.
+    /// Make a request with the specified method and URL.
+    /// Unknown keywords raise `TypeError` when this method is called.
     #[pyo3(signature = (method, url, **kwds))]
     pub fn request(
         &self,
@@ -738,11 +801,10 @@ impl BlockingClient {
         url: PyBackedStr,
         kwds: Option<Request>,
     ) -> PyResult<BlockingResponse> {
-        py.detach(|| {
-            pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(execute_request(self.0.clone(), method, url, kwds))
-                .map(Into::into)
-        })
+        self.0
+            .runtime
+            .block_on_task(py, execute_request(self.0.clone(), method, url, kwds))
+            .map(Into::into)
     }
 
     /// Open a connection to the origin of `url`, and leave it idle in the pool.
@@ -751,16 +813,15 @@ impl BlockingClient {
     /// the same proxies, with the same TLS and HTTP/2 settings. Each call opens
     /// a new connection, whether or not one is already idle, so it is worth it
     /// only where the request that will use it cannot be made yet.
-    #[inline]
     #[pyo3(signature = (url))]
     pub fn preconnect(&self, py: Python, url: PyBackedStr) -> PyResult<()> {
-        py.detach(|| {
-            pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(execute_preconnect(self.0.clone(), url))
-        })
+        self.0
+            .runtime
+            .block_on_task(py, execute_preconnect(self.0.clone(), url))
     }
 
     /// Make a WebSocket request to the specified URL.
+    /// Unknown keywords raise `TypeError` when this method is called.
     #[pyo3(signature = (url, **kwds))]
     pub fn websocket(
         &self,
@@ -768,22 +829,20 @@ impl BlockingClient {
         url: PyBackedStr,
         kwds: Option<WebSocketRequest>,
     ) -> PyResult<BlockingWebSocket> {
-        py.detach(|| {
-            pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(execute_websocket_request(self.0.clone(), url, kwds))
-                .map(Into::into)
-        })
+        self.0
+            .runtime
+            .block_on_task(py, execute_websocket_request(self.0.clone(), url, kwds))
+            .map(Into::into)
     }
 }
 
 #[pymethods]
 impl BlockingClient {
-    #[inline]
     fn __enter__(slf: PyRef<Self>) -> PyRef<Self> {
         slf
     }
 
-    #[inline]
+    /// Close the client like `close()`: cancel pending requests and reject new ones.
     fn __exit__<'py>(
         &self,
         _py: Python<'py>,
@@ -833,23 +892,13 @@ impl ClientHeaders {
 
     /// Insert a key-value pair into the headers of the client.
     #[pyo3(signature = (key, value))]
-    fn insert(
-        slf: PyRefMut<'_, Self>,
-        py: Python,
-        key: PyBackedStr,
-        value: PyBackedStr,
-    ) -> PyResult<()> {
+    fn insert(slf: PyRefMut<'_, Self>, py: Python, key: PyBackedStr, value: Text) -> PyResult<()> {
         Self::apply(slf, py, HeaderUpdate::Insert(key, value))
     }
 
     /// Append a key-value pair to the headers of the client.
     #[pyo3(signature = (key, value))]
-    fn append(
-        slf: PyRefMut<'_, Self>,
-        py: Python,
-        key: PyBackedStr,
-        value: PyBackedStr,
-    ) -> PyResult<()> {
+    fn append(slf: PyRefMut<'_, Self>, py: Python, key: PyBackedStr, value: Text) -> PyResult<()> {
         Self::apply(slf, py, HeaderUpdate::Append(key, value))
     }
 
@@ -872,7 +921,7 @@ impl ClientHeaders {
         slf: PyRefMut<'_, Self>,
         py: Python,
         key: PyBackedStr,
-        value: PyBackedStr,
+        value: Text,
     ) -> PyResult<()> {
         Self::insert(slf, py, key, value)
     }
@@ -921,7 +970,7 @@ fn build_client(
         apply_option!(set_if_some, builder, config.referer, referer);
         apply_option!(set_if_some_inner, builder, config.redirect, redirect);
 
-        // Cookie options.
+        // Cookie options. The jar was resolved when the client was created.
         apply_option!(
             set_if_some_inner,
             builder,
@@ -1070,11 +1119,9 @@ fn build_client(
             }
 
             if !opts.system_dns {
-                builder = builder.dns_resolver(HickoryResolver::new(opts.lookup_ip_strategy));
+                builder = builder.dns_resolver(HickoryResolver::new(opts.lookup_ip_strategy)?);
             }
-        } else {
-            builder = builder.dns_resolver(HickoryResolver::new(LookupIpStrategy::default()));
-        };
+        }
 
         // Compression options.
         apply_option!(set_if_some, builder, config.gzip, gzip);

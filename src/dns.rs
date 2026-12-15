@@ -2,15 +2,19 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
+use futures_util::FutureExt;
 use hickory_resolver::{
-    TokioResolver, config::ResolverConfig, lookup_ip::LookupIpIntoIter,
-    name_server::TokioConnectionProvider,
+    TokioResolver,
+    config::{CLOUDFLARE, ResolverConfig},
+    net::runtime::TokioRuntimeProvider,
 };
 use pyo3::{prelude::*, pybacked::PyBackedStr};
 use wreq::dns::{Addrs, Name, Resolve, Resolving};
+
+use crate::error::Error;
 
 define_enum!(
     /// The lookup ip strategy.
@@ -48,7 +52,7 @@ impl DnsOptions {
     /// `lookup_ip_strategy` only applies to hickory and has no effect when
     /// using the system DNS resolver.
     #[new]
-    #[pyo3(signature=(system_dns = false, lookup_ip_strategy = LookupIpStrategy::IPV4_AND_IPV6))]
+    #[pyo3(signature=(system_dns = true, lookup_ip_strategy = LookupIpStrategy::IPV4_AND_IPV6))]
     pub fn new(system_dns: bool, lookup_ip_strategy: LookupIpStrategy) -> Self {
         DnsOptions {
             system_dns,
@@ -67,79 +71,43 @@ impl DnsOptions {
     }
 }
 
-// Static resolvers for each IP strategy, lazily initialized
-static RESOLVER_IPV4_ONLY: OnceLock<TokioResolver> = OnceLock::new();
-static RESOLVER_IPV6_ONLY: OnceLock<TokioResolver> = OnceLock::new();
-static RESOLVER_IPV4_AND_IPV6: OnceLock<TokioResolver> = OnceLock::new();
-static RESOLVER_IPV6_THEN_IPV4: OnceLock<TokioResolver> = OnceLock::new();
-static RESOLVER_IPV4_THEN_IPV6: OnceLock<TokioResolver> = OnceLock::new();
-
 /// Wrapper around an [`TokioResolver`], which implements the `Resolve` trait.
 #[derive(Clone)]
 pub struct HickoryResolver {
-    /// Shared, lazily-initialized Tokio-based DNS resolver.
-    resolver: &'static TokioResolver,
+    // DNS connections must not outlive or cross the client's selected runtime.
+    resolver: TokioResolver,
 }
 
 impl HickoryResolver {
-    /// Create a new resolver with the default configuration,
-    /// which reads from `/etc/resolv.conf`. When that cannot be read,
-    /// Cloudflare DNS is used instead. The options are
-    /// overriden to look up for both IPv4 and IPv6 addresses
-    /// to work with "happy eyeballs" algorithm.
-    pub fn new(strategy: LookupIpStrategy) -> HickoryResolver {
-        let cell = match strategy {
-            LookupIpStrategy::IPV4_ONLY => &RESOLVER_IPV4_ONLY,
-            LookupIpStrategy::IPV6_ONLY => &RESOLVER_IPV6_ONLY,
-            LookupIpStrategy::IPV4_AND_IPV6 => &RESOLVER_IPV4_AND_IPV6,
-            LookupIpStrategy::IPV6_THEN_IPV4 => &RESOLVER_IPV6_THEN_IPV4,
-            LookupIpStrategy::IPV4_THEN_IPV6 => &RESOLVER_IPV4_THEN_IPV6,
+    /// Use the system DNS configuration, falling back to Cloudflare if unreadable.
+    pub fn new(strategy: LookupIpStrategy) -> Result<Self, Error> {
+        let mut builder = match TokioResolver::builder_tokio() {
+            Ok(resolver) => resolver,
+            Err(err) => {
+                eprintln!(
+                    "error reading DNS system conf: {}, using Cloudflare DNS",
+                    err
+                );
+                TokioResolver::builder_with_config(
+                    ResolverConfig::udp_and_tcp(&CLOUDFLARE),
+                    TokioRuntimeProvider::default(),
+                )
+            }
         };
-
-        HickoryResolver {
-            resolver: cell.get_or_init(move || {
-                let mut builder = match TokioResolver::builder_tokio() {
-                    Ok(resolver) => resolver,
-                    Err(err) => {
-                        eprintln!(
-                            "error reading DNS system conf: {}, using Cloudflare DNS",
-                            err
-                        );
-                        TokioResolver::builder_with_config(
-                            ResolverConfig::cloudflare(),
-                            TokioConnectionProvider::default(),
-                        )
-                    }
-                };
-                builder.options_mut().ip_strategy = strategy.into_ffi();
-                builder.build()
-            }),
-        }
+        builder.options_mut().ip_strategy = strategy.into_ffi();
+        let resolver = builder.build().map_err(Error::Dns)?;
+        Ok(Self { resolver })
     }
-}
-
-struct SocketAddrs {
-    iter: LookupIpIntoIter,
 }
 
 impl Resolve for HickoryResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let resolver = self.clone();
-        Box::pin(async move {
+        async move {
             let lookup = resolver.resolver.lookup_ip(name.as_str()).await?;
-            let addrs: Addrs = Box::new(SocketAddrs {
-                iter: lookup.into_iter(),
-            });
+            let addrs: Addrs = Box::new(lookup.into_iter().map(|ip| SocketAddr::new(ip, 0)));
             Ok(addrs)
-        })
-    }
-}
-
-impl Iterator for SocketAddrs {
-    type Item = SocketAddr;
-
-    #[inline(always)]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.iter.next().map(|ip_addr| SocketAddr::new(ip_addr, 0))
+        }
+        .boxed()
     }
 }

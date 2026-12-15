@@ -70,6 +70,7 @@ class Profile(Enum):
     Chrome151 = auto()
     Chrome152 = auto()
     Chrome153 = auto()
+    Chrome154 = auto()
 
     # Microsoft Edge versions
     Edge101 = auto()
@@ -113,6 +114,7 @@ class Profile(Enum):
     Firefox149 = auto()
     Firefox150 = auto()
     Firefox151 = auto()
+    Firefox152 = auto()
 
     # Safari versions
     SafariIos17_2 = auto()
@@ -247,6 +249,7 @@ class Emulation:
     Chrome151: ClassVar[Profile] = Profile.Chrome151
     Chrome152: ClassVar[Profile] = Profile.Chrome152
     Chrome153: ClassVar[Profile] = Profile.Chrome153
+    Chrome154: ClassVar[Profile] = Profile.Chrome154
 
     # Microsoft Edge versions
     Edge101: ClassVar[Profile] = Profile.Edge101
@@ -290,6 +293,7 @@ class Emulation:
     Firefox149: ClassVar[Profile] = Profile.Firefox149
     Firefox150: ClassVar[Profile] = Profile.Firefox150
     Firefox151: ClassVar[Profile] = Profile.Firefox151
+    Firefox152: ClassVar[Profile] = Profile.Firefox152
 
     # Safari versions
     SafariIos17_2: ClassVar[Profile] = Profile.SafariIos17_2
@@ -361,17 +365,18 @@ class Emulation:
         Create a new emulation configuration.
 
         Args:
-            profile: Whether to change the profile (browser/okhttp) information.
-            platform: Whether to change the platform (Windows/macOS/Linux/Android/iOS) information.
-            http2: Whether to enable HTTP/2.
-            headers: Whether to include default headers.
+            profile: The browser or HTTP client profile to use.
+            platform: The platform used for the profile's headers and user agent.
+            http2: Whether to apply the profile's HTTP/2 settings. False does not disable HTTP/2.
+            headers: Whether to apply the profile's header preset.
 
         Returns:
             A configured Emulation instance
 
         Example:
             ```python
-            # Chrome on Windows with HTTP/2 disabled
+            # Chrome on Windows without the profile's HTTP/2 settings
+            from wreq.emulation import Emulation, Platform, Profile
             option = Emulation(
                 profile=Profile.Chrome137,
                 platform=Platform.Windows,

@@ -117,7 +117,7 @@ class StreamId:
     MAX: ClassVar[Self]
     """The maximum allowed stream ID."""
 
-    def __init__(self, src: int) -> None:
+    def __init__(self, value: int) -> None:
         """
         Create a new StreamId.
         """
@@ -268,6 +268,8 @@ class SettingsOrder:
 class Params(TypedDict):
     """
     All parameters for HTTP/2 connections.
+
+    Unknown keyword arguments raise `TypeError` when constructing `Http2Options`.
     """
 
     initial_window_size: NotRequired[int]

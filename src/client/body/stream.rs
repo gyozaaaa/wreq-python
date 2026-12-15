@@ -1,185 +1,75 @@
+//! Request bodies streamed from Python iterators and async generators.
+//!
+//! `iter` reads a Python iterator, inline on a current-thread runtime or ahead of the upload
+//! through `pump`, and `async_gen` forwards an async generator from its event loop. The pump
+//! and the forwarder queue chunks through `queue`, which bounds how far they read ahead.
+
+mod async_gen;
+mod iter;
+mod pump;
+mod queue;
+
 use std::{
     pin::Pin,
-    sync::Arc,
+    sync::{Mutex, MutexGuard, PoisonError},
     task::{Context, Poll},
 };
 
 use bytes::Bytes;
-use futures_util::{FutureExt, Stream, StreamExt, stream::BoxStream};
-use http_body_util::BodyExt;
+use futures_util::{Stream, StreamExt, future::Either};
 use pyo3::{
-    coroutine::CancelHandle,
+    exceptions::PyStopIteration,
     intern,
     prelude::*,
-    pybacked::{PyBackedBytes, PyBackedStr},
+    types::{PyIterator, PyString},
 };
-use tokio::{sync::Mutex, task::JoinHandle};
 
-use crate::{buffer::PyBuffer, client::nogil::NoGIL, error::Error, header::HeaderMap};
+use self::{async_gen::AsyncStream, iter::SyncStream};
+use crate::extractor::{Binary, Text};
 
-type Pending = Option<JoinHandle<Option<PyResult<PyBytesLike>>>>;
+type Item = PyResult<PyBytesLike>;
 
-/// Python stream source.
-enum PyStreamSource {
-    Sync(Arc<Py<PyAny>>),
-    Async(Arc<Mutex<BoxStream<'static, Py<PyAny>>>>),
-}
-
-/// A bytes-like object that can be extracted from Python.
-#[derive(FromPyObject)]
+/// A request body chunk: `bytes` or `bytearray` data, or a `str` sent as UTF-8.
 pub enum PyBytesLike {
-    Bytes(PyBackedBytes),
-    String(PyBackedStr),
+    Bytes(Binary),
+    String(Text),
 }
 
-/// A bytes-like object that can be into Python.
-#[derive(IntoPyObject)]
-pub enum Frame {
-    Bytes(PyBuffer),
-    Trailers(HeaderMap),
-}
+/// A request body read from a Python iterator or async generator, for `body=` and
+/// multipart parts.
+pub struct PyStream(Either<SyncStream, AsyncStream>);
 
-/// A Python stream wrapper.
-pub struct PyStream {
-    inner: PyStreamSource,
-    pending: Pending,
-}
+// ===== impl PyBytesLike =====
 
-/// A bytes stream response.
-#[derive(Clone)]
-#[pyclass(subclass, frozen, skip_from_py_object)]
-pub struct Streamer(Arc<Mutex<Option<wreq::Response>>>);
+impl FromPyObject<'_, '_> for PyBytesLike {
+    type Error = PyErr;
 
-// ===== impl PyStream =====
-
-impl From<PyStreamSource> for PyStream {
-    #[inline]
-    fn from(inner: PyStreamSource) -> Self {
-        PyStream {
-            inner,
-            pending: None,
+    fn extract(ob: Borrowed<PyAny>) -> PyResult<Self> {
+        // Checked by type, so a str chunk does not first fail as bytes.
+        if ob.is_instance_of::<PyString>() {
+            ob.extract().map(PyBytesLike::String)
+        } else {
+            ob.extract().map(PyBytesLike::Bytes)
         }
     }
 }
 
-// ===== impl Streamer =====
-
-impl Streamer {
-    /// Create a new [`Streamer`] instance.
-    #[inline]
-    pub fn new(resp: wreq::Response) -> Streamer {
-        Streamer(Arc::new(Mutex::new(Some(resp))))
-    }
-
-    async fn next(self, error: fn() -> Error) -> PyResult<Frame> {
-        let frame = self
-            .0
-            .lock()
-            .await
-            .as_mut()
-            .ok_or_else(error)?
-            .frame()
-            .await
-            .ok_or_else(error)?
-            .map_err(Error::Library)?
-            .into_data()
-            .map_err(|frame| frame.into_trailers());
-
-        match frame {
-            Ok(bytes) => Ok(Frame::Bytes(PyBuffer::from(bytes))),
-            Err(Ok(trailers)) => Ok(Frame::Trailers(HeaderMap(trailers))),
-            Err(Err(frame)) => {
-                // This branch should be unreachable, as `http_body::Frame` can only be `Data` or
-                // `Trailers`. The `debug_assert!` will help catch any future
-                // changes that violate this assumption.
-                debug_assert!(false, "Unexpected frame type: {:?}", frame);
-                Err(error().into())
-            }
+impl PyBytesLike {
+    /// The chunk's length in bytes.
+    fn len(&self) -> usize {
+        match self {
+            PyBytesLike::Bytes(b) => b.0.len(),
+            PyBytesLike::String(s) => s.0.len(),
         }
     }
 }
-
-#[pymethods]
-impl Streamer {
-    #[inline]
-    fn __iter__(slf: PyRef<Self>) -> PyRef<Self> {
-        slf
-    }
-
-    #[inline]
-    fn __next__(&self, py: Python) -> PyResult<Frame> {
-        py.detach(|| {
-            pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(self.clone().next(|| Error::StopIteration))
-        })
-    }
-
-    #[inline]
-    fn __enter__(slf: PyRef<Self>) -> PyRef<Self> {
-        slf
-    }
-
-    #[inline]
-    fn __exit__<'py>(
-        &self,
-        py: Python,
-        _exc_type: &Bound<'py, PyAny>,
-        _exc_value: &Bound<'py, PyAny>,
-        _traceback: &Bound<'py, PyAny>,
-    ) {
-        py.detach(|| self.0.blocking_lock().take());
-    }
-}
-
-#[pymethods]
-impl Streamer {
-    #[inline]
-    fn __aiter__(slf: PyRef<Self>) -> PyRef<Self> {
-        slf
-    }
-
-    #[inline]
-    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(
-            py,
-            self.clone().next(|| Error::StopAsyncIteration),
-        )
-    }
-
-    #[inline]
-    async fn __aenter__(slf: Py<Self>) -> PyResult<Py<Self>> {
-        Ok(slf)
-    }
-
-    #[inline]
-    async fn __aexit__(
-        &self,
-        _exc_type: Py<PyAny>,
-        _exc_val: Py<PyAny>,
-        _traceback: Py<PyAny>,
-    ) -> PyResult<()> {
-        let this = self.0.clone();
-        NoGIL::new(
-            async move {
-                if let Some(resp) = this.lock().await.take() {
-                    drop(resp)
-                }
-                Ok(())
-            },
-            CancelHandle::new(),
-        )
-        .await
-    }
-}
-
-// ===== PyBytesLike =====
 
 impl From<PyBytesLike> for Bytes {
     #[inline]
     fn from(value: PyBytesLike) -> Self {
         match value {
-            PyBytesLike::Bytes(b) => Bytes::from_owner(b),
-            PyBytesLike::String(s) => Bytes::from_owner(s),
+            PyBytesLike::Bytes(b) => b.0,
+            PyBytesLike::String(s) => s.0,
         }
     }
 }
@@ -190,69 +80,45 @@ impl FromPyObject<'_, '_> for PyStream {
     type Error = PyErr;
 
     fn extract(ob: Borrowed<PyAny>) -> PyResult<Self> {
-        if ob.hasattr(intern!(ob.py(), "asend"))? {
-            pyo3_async_runtimes::tokio::into_stream_v2(ob.to_owned())
-                .map(StreamExt::boxed)
-                .map(Mutex::new)
-                .map(Arc::new)
-                .map(PyStreamSource::Async)
-                .map(PyStream::from)
+        // Iterators are checked first; probing `asend` would raise for each of them.
+        let source = if ob.cast::<PyIterator>().is_err() && ob.hasattr(intern!(ob.py(), "asend"))? {
+            Either::Right(AsyncStream::new(ob.to_owned())?)
         } else {
-            ob.extract::<Py<PyAny>>()
-                .map(Arc::new)
-                .map(PyStreamSource::Sync)
-                .map(PyStream::from)
-                .map_err(Into::into)
+            Either::Left(SyncStream::new(ob.to_owned().unbind()))
+        };
+        Ok(PyStream(source))
+    }
+}
+
+impl PyStream {
+    /// Hand an unread iterator to a request the calling thread sends; an async generator
+    /// keeps forwarding on its own loop.
+    pub fn claim(&mut self) {
+        if let Either::Left(stream) = &mut self.0 {
+            stream.claim();
         }
     }
 }
 
 impl Stream for PyStream {
-    type Item = PyResult<PyBytesLike>;
+    type Item = Item;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.as_mut().get_mut();
-        let mut pending = match this.pending.take() {
-            Some(pending) => pending,
-            None => {
-                let runtime = pyo3_async_runtimes::tokio::get_runtime();
-
-                // Move GIL acquisition to blocking threads to prevent blocking async runtime.
-                // This is crucial because holding the GIL in async tasks can block the entire
-                // async executor and cause deadlocks or performance degradation.
-                match this.inner {
-                    PyStreamSource::Sync(ref ob) => {
-                        let ob = ob.clone();
-                        runtime.spawn_blocking(move || {
-                            Python::attach(|py| {
-                                ob.call_method0(py, intern!(py, "__next__"))
-                                    .ok()
-                                    .map(|ob| ob.extract(py))
-                            })
-                        })
-                    }
-                    PyStreamSource::Async(ref stream) => {
-                        let stream = stream.clone();
-                        runtime.spawn(async move {
-                            let ob = stream.lock().await.next().await;
-                            tokio::task::spawn_blocking(move || {
-                                Python::attach(|py| ob.map(|ob| ob.extract(py)))
-                            })
-                            .await
-                            .ok()?
-                        })
-                    }
-                }
-            }
-        };
-
-        match pending.poll_unpin(cx) {
-            Poll::Ready(Ok(res)) => Poll::Ready(res),
-            Poll::Ready(Err(_)) => Poll::Ready(None),
-            Poll::Pending => {
-                this.pending.replace(pending);
-                Poll::Pending
-            }
-        }
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().0.poll_next_unpin(cx)
     }
+}
+
+/// Call `__next__`, ending the stream at StopIteration.
+fn next_item(py: Python<'_>, iter: &Py<PyAny>) -> Option<Item> {
+    match iter.call_method0(py, intern!(py, "__next__")) {
+        Ok(ob) => Some(ob.extract(py)),
+        Err(err) if err.is_instance_of::<PyStopIteration>(py) => None,
+        Err(err) => Some(Err(err)),
+    }
+}
+
+/// Lock `mutex`, recovering it from a panicked holder.
+#[inline]
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

@@ -11,7 +11,7 @@ including proper support for headers that can have multiple values (like
 Set-Cookie, Accept-Encoding, etc.).
 """
 
-from typing import Mapping, Iterator, Sequence, Tuple
+from typing import Iterator, Tuple
 
 __all__ = ["HeaderMap", "OrigHeaderMap"]
 
@@ -27,9 +27,12 @@ class HeaderMap:
     The implementation follows HTTP/1.1 specifications for header handling
     and provides both dictionary-like access and specialized methods for
     HTTP header manipulation.
+
+    Header names and values are returned as read-only memoryviews.
+    Each view retains its backing data even if the map is changed or deleted.
     """
 
-    def __getitem__(self, key: str) -> bytes | None:
+    def __getitem__(self, key: str) -> memoryview | None:
         """Get the first value for a header name (case-insensitive)."""
         ...
 
@@ -49,7 +52,7 @@ class HeaderMap:
         """Return the total number of header values (not unique names)."""
         ...
 
-    def __iter__(self) -> Iterator[Tuple[bytes, bytes]]:
+    def __iter__(self) -> Iterator[Tuple[memoryview, memoryview]]:
         """Iterate all header(name, value) pairs, including duplicates for multiple values."""
         ...
 
@@ -58,13 +61,13 @@ class HeaderMap:
         ...
 
     def __init__(
-        self, init: Mapping[str, str] | None = None, capacity: int | None = None
+        self, dict: dict[str, str] | None = None, capacity: int | None = None
     ) -> None:
         """
         Create a new HeaderMap.
 
         Args:
-            init: Optional dictionary to initialize headers from
+            dict: Optional dictionary to initialize headers from
             capacity: Optional initial capacity hint for performance
 
         Returns:
@@ -152,7 +155,7 @@ class HeaderMap:
         """
         ...
 
-    def get(self, key: str, default: bytes | None = None) -> bytes | None:
+    def get(self, key: str, default: bytes | None = None) -> memoryview | None:
         r"""
         Get the first value for a header name with optional default.
 
@@ -165,15 +168,15 @@ class HeaderMap:
             default: Value to return if header doesn't exist
 
         Returns:
-            The first header value as bytes, or the default value
+            A read-only view of the first header value, or of the default value
         """
         ...
 
-    def get_all(self, key: str) -> Iterator[bytes]:
+    def get_all(self, key: str) -> list[memoryview]:
         r"""
         Get all values for a header name.
 
-        Returns an iterator over all values associated with the header name.
+        Returns a list of read-only views of all values associated with the header name.
         This is useful for headers that can have multiple values, such as
         Set-Cookie, Accept-Encoding, or custom headers.
 
@@ -181,25 +184,25 @@ class HeaderMap:
             key: The header name (case-insensitive)
 
         Returns:
-            An iterator over all header values
+            A list of read-only header value views
         """
         ...
 
-    def values(self) -> Iterator[bytes]:
+    def values(self) -> list[memoryview]:
         """
-        Iterate over all header values.
+        Get all header values.
 
         Returns:
-            An iterator over all header values as bytes.
+            A list of read-only header value views.
         """
         ...
 
-    def keys(self) -> Iterator[bytes]:
+    def keys(self) -> list[memoryview]:
         """
-        Iterate over unique header names.
+        Get all unique header names.
 
         Returns:
-            An iterator over unique header names as bytes.
+            A list of read-only header name views.
         """
         ...
 
@@ -259,6 +262,8 @@ class OrigHeaderMap:
     The map stores a mapping between the case-insensitive (standard) header name and the
     original case-sensitive header name as it appeared in the HTTP message.
 
+    Iteration returns pairs of read-only memoryviews that retain their backing data.
+
     Example:
         If an HTTP message included the following headers:
 
@@ -277,7 +282,7 @@ class OrigHeaderMap:
 
     def __init__(
         self,
-        init: Sequence[str] | None = None,
+        init: list[str] | None = None,
         capacity: int | None = None,
     ) -> None:
         """
@@ -289,7 +294,7 @@ class OrigHeaderMap:
         """
         ...
 
-    def __iter__(self) -> Iterator[Tuple[bytes, bytes]]:
+    def __iter__(self) -> Iterator[Tuple[memoryview, memoryview]]:
         """
         Returns an iterator over the (standard_name, original_name) pairs.
 
@@ -308,24 +313,22 @@ class OrigHeaderMap:
         """
         Insert a new header name into the collection.
 
-        If the map did not previously have this key present, then False is returned.
-        If the map did have this key present, the new value is pushed to the end
-        of the list of values currently associated with the key. The key is not
-        updated, though; this matters for types that can be == without being identical.
+        Append the spelling to the entries for this case-insensitive name.
+        Repeated names retain their individual spelling and insertion order.
 
         Args:
             value: The header name to insert.
 
         Returns:
-            True if the key was newly inserted, False if it already existed.
+            True if the name already existed, False if it is a new name.
         """
         ...
 
-    def extend(self, other: "OrigHeaderMap") -> None:
+    def extend(self, iter: "OrigHeaderMap") -> None:
         """
         Extends the map with all entries from another OrigHeaderMap, preserving order.
 
         Args:
-            other: Another OrigHeaderMap to extend from.
+            iter: Another OrigHeaderMap to extend from.
         """
         ...
